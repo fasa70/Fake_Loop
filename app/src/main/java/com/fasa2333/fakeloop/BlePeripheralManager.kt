@@ -7,18 +7,40 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
-import java.util.*
+import java.util.Collections
+import java.util.UUID
 
 private const val TAG = "BlePeripheralManager"
+private const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+
+/** 把十六进制字符串（可含空白）转成字节数组。 */
+internal fun hexStringToByteArray(s: String): ByteArray {
+    val cleaned = s.filterNot { it.isWhitespace() }
+    require(cleaned.length % 2 == 0) { "hex string length must be even, got ${cleaned.length}" }
+    val data = ByteArray(cleaned.length / 2)
+    var i = 0
+    while (i < cleaned.length) {
+        data[i / 2] = ((Character.digit(cleaned[i], 16) shl 4) + Character.digit(cleaned[i + 1], 16)).toByte()
+        i += 2
+    }
+    return data
+}
 
 class BlePeripheralManager(private val context: Context) {
     private val bluetoothManager: BluetoothManager? = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
     private var advertiser: BluetoothLeAdvertiser? = bluetoothAdapter?.bluetoothLeAdvertiser
     private var gattServer: BluetoothGattServer? = null
+
     // Track whether we are currently advertising to prevent duplicate starts
     @Volatile
     private var advertisingActive: Boolean = false
+
+    /** 广播状态回调：active=true 表示广播中；active=false 时 error 为失败原因，null 表示正常停止 */
+    var onAdvertisingChanged: ((active: Boolean, error: String?) -> Unit)? = null
+
+    /** 已连接（GATT 连接）设备数量变化回调 */
+    var onConnectionCountChanged: ((count: Int) -> Unit)? = null
 
     // UUIDs for the service and characteristics (using 16-bit FFF0/FFF1/FFF2 expanded to 128-bit)
     private val SERVICE_UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
@@ -26,11 +48,14 @@ class BlePeripheralManager(private val context: Context) {
     private val CHAR_RW_UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
 
     private val subscribedDevices = Collections.synchronizedSet(mutableSetOf<BluetoothDevice>())
+    private val connectedDevices = Collections.synchronizedSet(mutableSetOf<BluetoothDevice>())
 
     fun isAdvertising(): Boolean = advertisingActive
 
-    fun isPeripheralSupported(): Boolean {
-        return bluetoothAdapter?.isMultipleAdvertisementSupported == true && bluetoothAdapter?.isEnabled == true
+    private fun fail(reason: String) {
+        Log.e(TAG, "startPeripheral failed: $reason")
+        advertisingActive = false
+        onAdvertisingChanged?.invoke(false, reason)
     }
 
     @SuppressLint("MissingPermission")
@@ -40,18 +65,27 @@ class BlePeripheralManager(private val context: Context) {
             Log.i(TAG, "startPeripheral called but advertising already active; ignoring")
             return
         }
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-            Log.e(TAG, "Bluetooth not available or disabled")
+        val adapter = bluetoothAdapter
+        if (adapter == null) {
+            fail("设备没有蓝牙模块")
+            return
+        }
+        if (!adapter.isEnabled) {
+            fail("蓝牙未开启，请先打开蓝牙")
+            return
+        }
+        if (!adapter.isMultipleAdvertisementSupported) {
+            fail("此手机不支持 BLE 外设广播模式")
             return
         }
 
-        advertiser = bluetoothAdapter.bluetoothLeAdvertiser
+        advertiser = adapter.bluetoothLeAdvertiser
         if (advertiser == null) {
-            Log.e(TAG, "Device does not support BLE advertising (peripheral mode)")
+            fail("此手机不支持 BLE 广播")
             return
         }
 
-        startGattServer()
+        if (!startGattServer()) return
         startAdvertising()
     }
 
@@ -59,20 +93,25 @@ class BlePeripheralManager(private val context: Context) {
     fun stopPeripheral() {
         stopAdvertising()
         stopGattServer()
+        onAdvertisingChanged?.invoke(false, null)
     }
 
     @SuppressLint("MissingPermission")
-    private fun startGattServer() {
+    private fun startGattServer(): Boolean {
         // If GATT server is already open, don't recreate it
         if (gattServer != null) {
             Log.i(TAG, "GATT server already started; skipping startGattServer")
-            return
+            return true
         }
-        val manager = bluetoothManager ?: return
+        val manager = bluetoothManager
+        if (manager == null) {
+            fail("无法获取蓝牙服务")
+            return false
+        }
         gattServer = manager.openGattServer(context, gattServerCallback)
         if (gattServer == null) {
-            Log.e(TAG, "Failed to open GATT server")
-            return
+            fail("无法打开 GATT 服务器")
+            return false
         }
 
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -82,8 +121,10 @@ class BlePeripheralManager(private val context: Context) {
             BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
             BluetoothGattCharacteristic.PERMISSION_READ
         )
-        val cccd = BluetoothGattDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"),
-            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE)
+        val cccd = BluetoothGattDescriptor(
+            UUID.fromString(CCCD_UUID),
+            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+        )
         charNotify.addDescriptor(cccd)
 
         val charRw = BluetoothGattCharacteristic(
@@ -98,6 +139,7 @@ class BlePeripheralManager(private val context: Context) {
         gattServer?.clearServices()
         gattServer?.addService(service)
         Log.i(TAG, "GATT server started with service fff0 and characteristics fff1/fff2")
+        return true
     }
 
     @SuppressLint("MissingPermission")
@@ -105,6 +147,8 @@ class BlePeripheralManager(private val context: Context) {
         gattServer?.close()
         gattServer = null
         subscribedDevices.clear()
+        connectedDevices.clear()
+        onConnectionCountChanged?.invoke(0)
     }
 
     @SuppressLint("MissingPermission")
@@ -137,8 +181,7 @@ class BlePeripheralManager(private val context: Context) {
 
         // Original manufacturer AD in the provided packet uses company id 0x00EE and payload bytes:
         // 4C 4F 4F 50 00 02 00  (ASCII "L O O P" + 0x00 0x02 0x00)
-        val manufPayloadHex = "4C4F4F50000200"
-        val manufPayload = hexStringToByteArray(manufPayloadHex)
+        val manufPayload = hexStringToByteArray("4C4F4F50000200")
         val companyId = 0x00EE
         advertiseDataBuilder.addManufacturerData(companyId, manufPayload)
 
@@ -151,8 +194,7 @@ class BlePeripheralManager(private val context: Context) {
             advertiser?.startAdvertising(settings, advertiseData, advertiseCallback)
             Log.i(TAG, "Started advertising (build attempt compatible with Android AdvertiseData)")
         } catch (ex: Exception) {
-            advertisingActive = false
-            Log.e(TAG, "startAdvertising exception: ${ex.message}")
+            fail("启动广播异常：${ex.message}")
         }
     }
 
@@ -167,12 +209,22 @@ class BlePeripheralManager(private val context: Context) {
             super.onStartSuccess(settingsInEffect)
             advertisingActive = true
             Log.i(TAG, "Advertise start success: $settingsInEffect")
+            onAdvertisingChanged?.invoke(true, null)
         }
 
         override fun onStartFailure(errorCode: Int) {
             super.onStartFailure(errorCode)
             advertisingActive = false
-            Log.e(TAG, "Advertise start failed: $errorCode")
+            val reason = when (errorCode) {
+                AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE -> "广播数据超过长度限制"
+                AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "广播实例过多"
+                AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED -> "广播已启动"
+                AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR -> "蓝牙内部错误"
+                AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "此手机不支持 BLE 外设广播"
+                else -> "未知错误($errorCode)"
+            }
+            Log.e(TAG, "Advertise start failed: $errorCode ($reason)")
+            onAdvertisingChanged?.invoke(false, reason)
         }
     }
 
@@ -181,16 +233,22 @@ class BlePeripheralManager(private val context: Context) {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             super.onConnectionStateChange(device, status, newState)
             Log.i(TAG, "GATT connection state changed: ${device.address} -> $newState (status=$status)")
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                subscribedDevices.remove(device)
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> connectedDevices.add(device)
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    connectedDevices.remove(device)
+                    subscribedDevices.remove(device)
+                }
             }
+            onConnectionCountChanged?.invoke(connectedDevices.size)
         }
 
         @SuppressLint("MissingPermission")
         override fun onDescriptorWriteRequest(device: BluetoothDevice?, requestId: Int, descriptor: BluetoothGattDescriptor?, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?) {
             super.onDescriptorWriteRequest(device, requestId, descriptor, preparedWrite, responseNeeded, offset, value)
-            if (descriptor?.uuid?.toString()?.equals("00002902-0000-1000-8000-00805f9b34fb", ignoreCase = true) == true && device != null) {
-                val enabled = value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true
+            if (descriptor?.uuid?.toString()?.equals(CCCD_UUID, ignoreCase = true) == true && device != null) {
+                val enabled = value?.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == true ||
+                        value?.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) == true
                 if (enabled) {
                     subscribedDevices.add(device)
                     Log.i(TAG, "Device subscribed for notifications: ${device.address}")
@@ -212,8 +270,13 @@ class BlePeripheralManager(private val context: Context) {
         override fun onCharacteristicReadRequest(device: BluetoothDevice?, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic?) {
             super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
             if (device == null || characteristic == null) return
-            val value = characteristic.value ?: byteArrayOf(0x00)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
+            val full = characteristic.value ?: byteArrayOf(0x00)
+            if (offset > full.size) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                return
+            }
+            val value = if (offset == 0) full else full.copyOfRange(offset, full.size)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
         }
 
         @SuppressLint("MissingPermission")
@@ -233,31 +296,31 @@ class BlePeripheralManager(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun notifySubscribers(data: ByteArray) {
-        val service = gattServer?.getService(SERVICE_UUID) ?: run {
-            Log.e(TAG, "Service not found when notifying")
+        val server = gattServer ?: run {
+            Log.e(TAG, "GATT server not started when notifying")
             return
         }
-        val char = service.getCharacteristic(CHAR_NOTIFY_UUID)
-        if (char == null) {
+        val char = server.getService(SERVICE_UUID)?.getCharacteristic(CHAR_NOTIFY_UUID) ?: run {
             Log.e(TAG, "Notify characteristic not found")
             return
         }
-        char.value = data
-        val devicesCopy = ArrayList(subscribedDevices)
+        val devicesCopy = synchronized(subscribedDevices) { subscribedDevices.toList() }
+        if (devicesCopy.isEmpty()) {
+            Log.i(TAG, "No subscribers, skip notify")
+            return
+        }
         for (device in devicesCopy) {
-            val ok = gattServer?.notifyCharacteristicChanged(device, char, false) ?: false
+            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Android 13+ 使用带 value 参数的新重载
+                server.notifyCharacteristicChanged(device, char, false, data)
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    char.value = data
+                    server.notifyCharacteristicChanged(device, char, false)
+                }
+            }
             Log.i(TAG, "Notified ${device.address} ok=$ok")
         }
-    }
-
-    private fun hexStringToByteArray(s: String): ByteArray {
-        val len = s.length
-        val data = ByteArray(len / 2)
-        var i = 0
-        while (i < len) {
-            data[i / 2] = ((Character.digit(s[i], 16) shl 4) + Character.digit(s[i + 1], 16)).toByte()
-            i += 2
-        }
-        return data
     }
 }

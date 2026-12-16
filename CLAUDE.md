@@ -87,7 +87,7 @@ README.md                                # 项目简介
 
 ### 数据包格式
 
-跳绳数据包为固定 18 字节十六进制字符串，格式：
+跳绳数据包为固定 16 字节十六进制字符串，格式：
 ```
 6F040B000000XXXX6930005703D802A8
 ```
@@ -99,12 +99,14 @@ README.md                                # 项目简介
 
 1. 点击「开始跳绳」按钮 → 发送开始包 → 进入协程循环
 2. 每秒迭代一次：计算增量 → 组装包 → 发送 → `delay(1000)` 等待下一秒
-3. 剩余时间归零时退出循环 → 发送结束状态（`isRunning = false`）
+3. 到达 `finalTarget` 时立即退出循环（不等剩余时间耗尽）→ 发送结束状态（`isRunning = false`）
 
 ### 随机增量逻辑
 
-- **随机开关开启**：目标跳数会在启动时附加 `(0..50).random()` 的一次性偏移
-- **每秒增量** = `floor(剩余跳数 / 剩余秒数) + (0..2).random()`，并钳位到不超过剩余跳数
+- **随机开关开启**：目标跳数会在启动时附加 `(0..50).random()` 的一次性偏移，并钳制到上限 6553（`跳数 × 10` 需放进 4 位十六进制）
+- **每秒累计跳数** = `round(finalTarget × (u + 0.02 × sin(πu)) + wobble)`，其中 `u = 已过秒数 / activeSeconds`，`activeSeconds = max(1, round(目标时间 × 0.85))`（提前在目标时间的 85% 处跑完，留出余量），`wobble = 0.85 × 上一秒 wobble + 随机(-s, s)`（AR(1) 慢变抖动，`s = max(0.5, 0.10 × 速率)`）；每秒还有 1.2% 概率停顿（0 增量）；累计值只增不减
+- **到达即结束**：`currentJumps >= finalTarget` 时发送完该包立刻 `break` 退出循环，不再空转等剩余时间
+- **随机开关关闭**：去掉 wobble 与停顿，仅保留疲劳曲线，匀速确定性发送
 
 ### 持久化存储
 
@@ -120,4 +122,4 @@ prefs.getInt(key, defaultValue)          // 读取
 - BLE 权限需要在 Android S+ 上单独请求 `BLUETOOTH_ADVERTISE` / `BLUETOOTH_CONNECT` / `BLUETOOTH_SCAN`；旧版本需 `ACCESS_FINE_LOCATION`。
 - 设备名固定为 `LR029429BD`，若系统设置中修改了名称需对应修改此常量。
 - 编译依赖：`compileSdk = release(36)`，需安装 Android SDK Build-Tools 36 及对应 Compose 库版本。
-- 当前为版本 `1.1.0`（`versionCode = 3`），若需升级注意 `build.gradle.kts` 中 `versionCode` 增幅。
+- 当前为版本 `1.1.2`（`versionCode = 5`），若需升级注意 `build.gradle.kts` 中 `versionCode` 增幅。
